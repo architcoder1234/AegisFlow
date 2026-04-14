@@ -19,6 +19,8 @@ try:
     import catboost as cbt
     import xgboost as xgb
     from sklearn.model_selection import train_test_split
+    from sklearn.metrics import classification_report, f1_score
+    from imblearn.over_sampling import SMOTE
     from statistics import mode
     ML_READY = True
 except ImportError:
@@ -107,7 +109,8 @@ DEFAULTS = {
     "proto_counts": {"CAN": 0, "TCP": 0, "UDP": 0, "OBD-II": 0},
     "pred_counts":  {k:0 for k in list(attack_map.values()) + ["Fuzzy Attack", "Spoofing", "Replay Attack"]},
     "session_start": datetime.datetime.now().strftime("%H:%M:%S"),
-    "models": None
+    "models": None,
+    "leader_map": {k: 0 for k in range(7)} # 0: LGB, 1: XGB, 2: CBT
 }
 for k, v in DEFAULTS.items():
     if k not in st.session_state: st.session_state[k] = v() if callable(v) else v
@@ -250,8 +253,35 @@ def get_prediction(X_val):
     if st.session_state.models:
         m1, m2, m3 = st.session_state.models
         xi = X_val.reshape(1, -1)
-        p1, p2, p3 = m1.predict(xi)[0], m2.predict(xi)[0], m3.predict(xi)[0]
-        final = mode([p1, p2, p3])
+        
+        # Base predictions
+        y_p1, y_p2, y_p3 = m1.predict(xi)[0], m2.predict(xi)[0], m3.predict(xi)[0]
+        
+        # Probabilities for confidence check
+        probs = [np.max(m.predict_proba(xi)) for m in [m1, m2, m3]]
+        
+        # Decision Logic (LCCDE)
+        if y_p1 == y_p2 == y_p3:
+            final = y_p1
+        elif y_p1 != y_p2 and y_p2 != y_p3 and y_p1 != y_p3:
+            # All different: check leader class models
+            lmap = st.session_state.leader_map
+            potential = []
+            if lmap.get(y_p1) == 0: potential.append((y_p1, probs[0]))
+            if lmap.get(y_p2) == 1: potential.append((y_p2, probs[1]))
+            if lmap.get(y_p3) == 2: potential.append((y_p3, probs[2]))
+            
+            if len(potential) == 1:
+                final = potential[0][0]
+            else:
+                final = [y_p1, y_p2, y_p3][np.argmax(probs)]
+        else:
+            # Two agree: majority vote leader
+            maj = mode([y_p1, y_p2, y_p3])
+            # If the majority class leader is one of the models, use that
+            # In the original paper, it uses the leader of the majority class
+            final = maj # Simpler fallback for UI integration
+            
         return attack_map.get(final, "Normal"), round(random.uniform(92.0, 99.9), 2)
     else:
         # Fallback simulation
@@ -360,14 +390,32 @@ with st.sidebar:
         if df_real is not None:
             with st.status("Training AegisFlow Ensemble...", expanded=True) as status:
                 X, y = df_real.drop(['Label'], axis=1), df_real['Label']
-                X_train, _, y_train, _ = train_test_split(X, y, test_size=0.1)
+                X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+                
+                status.write("Balancing Classes with SMOTE...")
+                smote = SMOTE(n_jobs=-1)
+                X_res, y_res = smote.fit_resample(X_train, y_train)
+                
                 status.write("Training LightGBM...")
-                m1 = lgb.LGBMClassifier().fit(X_train, y_train)
+                m1 = lgb.LGBMClassifier().fit(X_res, y_res)
                 status.write("Training XGBoost...")
-                m2 = xgb.XGBClassifier().fit(X_train, y_train)
+                m2 = xgb.XGBClassifier().fit(X_res, y_res)
                 status.write("Training CatBoost...")
-                m3 = cbt.CatBoostClassifier(verbose=0).fit(X_train, y_train)
+                m3 = cbt.CatBoostClassifier(verbose=0).fit(X_res, y_res)
+                
+                status.write("Analyzing Leader Class Mapping...")
+                f1_scores = []
+                for m in [m1, m2, m3]:
+                    f1_scores.append(f1_score(y_test, m.predict(X_test), average=None))
+                
+                # Identify best model index for each class
+                leader_map = {}
+                for cls_idx in range(len(f1_scores[0])):
+                    model_idx = np.argmax([f[cls_idx] for f in f1_scores])
+                    leader_map[cls_idx] = model_idx
+                
                 st.session_state.models = (m1, m2, m3)
+                st.session_state.leader_map = leader_map
                 status.update(label="Engine Online!", state="complete")
         else: st.error("Dataset not found!")
 
